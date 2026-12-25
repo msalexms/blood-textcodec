@@ -1,0 +1,491 @@
+/// Bytes to text: the decoders of the standard, fed a byte at a time.
+namespace textcodec
+
+/// The text of some bytes. What didn't decode is in `text` as U+FFFD.
+pub struct Decoded {
+    pub text: str
+    /// How many errors there were, each a U+FFFD in `text`.
+    pub errors: u64
+    /// Where the bytes of the first error start.
+    pub first_error: Option<u64>
+}
+
+/// Whether some bytes didn't decode, so that encoding the text back would not give the same file.
+pub fn Decoded.had_errors(d: Decoded) -> bool {
+    d.errors > 0
+}
+
+/// The text of `bytes`. The byte order mark that `encoding` says they have is dropped.
+pub fn decode(bytes: [u8], encoding: Encoding) -> Decoded {
+    let d = Decoder.new(encoding)
+    let out = std.bytes.Bytes.with_capacity(bytes.len + bytes.len / 2 + 3)
+    d.run(bytes, mut out)
+    d.end(mut out)
+    Decoded { text: out.into_str_lossy(), errors: d.errors, first_error: d.first_error }
+}
+
+/// Decodes a file fed in parts of any size: the parts may cut a character anywhere.
+pub struct Decoder {
+    priv encoding: Encoding
+    priv family: Family
+    priv big_endian: bool
+    /// The index: of one encoding, or 128 places from `base` if single-byte.
+    priv table: Vec<u32>
+    priv base: u64
+    /// JIS X 0212 for EUC-JP, the ranges for gb18030.
+    priv extra: Vec<u32>
+    priv bom: Vec<u8>
+    /// How much of `bom` has come; its length once that is settled.
+    priv bom_seen: u64
+    priv bom_done: bool
+    /// The bytes read of a character that isn't complete, as the standard names them.
+    priv first: u8
+    priv second: u8
+    priv third: u8
+    priv jis0212: bool
+    /// UTF-8: the bits so far, the bytes to come and the range of the next one.
+    priv bits: u32
+    priv needed: u64
+    priv lower: u8
+    priv upper: u8
+    /// UTF-16: a byte waiting for its pair, and a leading surrogate waiting for its own.
+    priv half: Option<u8>
+    priv surrogate: u32
+    /// Where in the file the incomplete character starts, and the next byte is.
+    priv start: u64
+    priv at: u64
+    priv errors: u64
+    priv first_error: Option<u64>
+}
+
+/// A decoder at the start of a file. It unpacks the tables of its encoding, which takes a moment
+/// for the Asian ones: to decode many files, keep it and call [[textcodec.Decoder.reset]].
+pub fn Decoder.new(encoding: Encoding) -> Decoder {
+    let family = encoding.family()
+    let table: Vec<u32> = match family {
+        .Utf8 | .Utf16 => [],
+        .Single => unpack(SINGLE),
+        .ShiftJis | .EucJp => unpack(JIS0208),
+        .Gb => unpack(GB18030),
+        .Big5 => unpack(BIG5),
+        .EucKr => unpack(EUC_KR),
+    }
+    let extra: Vec<u32> = match family {
+        .EucJp => unpack(JIS0212),
+        .Gb => unpack(GB18030_RANGES),
+        _ => [],
+    }
+    Decoder {
+        encoding, family, big_endian: encoding.slot() == 2, table: move table,
+        base: if family == .Single { single_base(encoding) } else { 0 }, extra: move extra,
+        bom: encoding.bom(), bom_seen: 0, bom_done: false, first: 0, second: 0, third: 0, jis0212: false,
+        bits: 0, needed: 0, lower: 0x80, upper: 0xBF, half: .None, surrogate: 0, start: 0, at: 0,
+        errors: 0, first_error: .None,
+    }
+}
+
+/// Where the 128 places of a single-byte encoding start in its table.
+fn single_base(e: Encoding) -> u64 {
+    (e.slot() - 3) * 128
+}
+
+pub fn Decoder.encoding(d: Decoder) -> Encoding {
+    d.encoding
+}
+
+/// How many errors there have been so far.
+pub fn Decoder.errors(d: Decoder) -> u64 {
+    d.errors
+}
+
+/// Where in the file the bytes of the first error start.
+pub fn Decoder.first_error(d: Decoder) -> Option<u64> {
+    d.first_error
+}
+
+/// The text of the next part of the file. A character cut at its end comes with the next part.
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len + bytes.len / 2 + 3)
+    d.run(bytes, mut out)
+    out.into_str_lossy()
+}
+
+/// Call at the end of the file: gives U+FFFD, and counts an error, if it ended inside a character.
+pub fn Decoder.finish(mut d: Decoder) -> str {
+    let out = std.bytes.Bytes.new()
+    d.end(mut out)
+    out.into_str_lossy()
+}
+
+/// Back to the start of a file, with no errors.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.bom_seen = 0
+    d.bom_done = false
+    d.clear()
+    d.at = 0
+    d.errors = 0
+    d.first_error = .None
+}
+
+/// Forgets an incomplete character.
+fn Decoder.clear(mut d: Decoder) {
+    d.first = 0
+    d.second = 0
+    d.third = 0
+    d.jis0212 = false
+    d.needed = 0
+    d.lower = 0x80
+    d.upper = 0xBF
+    d.half = .None
+    d.surrogate = 0
+}
+
+fn Decoder.idle(d: Decoder) -> bool {
+    d.first == 0 && d.needed == 0 && d.half is .None && d.surrogate == 0
+}
+
+fn Decoder.run(mut d: Decoder, bytes: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while !d.bom_done && i < bytes.len {
+        if d.bom_seen == d.bom.len() {
+            d.bom_done = true
+        } else if bytes[i] == d.bom[d.bom_seen] {
+            d.bom_seen += 1
+            i += 1
+        } else {
+            d.no_bom(mut out)
+        }
+    }
+    // Text that is all right, as nearly all UTF-8 is, needs no copying byte by byte.
+    if d.family == .Utf8 && d.idle() && i < bytes.len {
+        let rest = bytes[i..bytes.len]
+        let whole = std.bytes.utf8_safe_prefix_len(rest, rest.len)
+        if std.bytes.is_valid_utf8(rest[0..whole]) {
+            out.push_bytes(rest[0..whole])
+            i += whole
+        }
+    }
+    while i < bytes.len {
+        if d.family != .Utf16 && bytes[i] < 0x80 && d.idle() {
+            let from = i
+            while i < bytes.len && bytes[i] < 0x80 {
+                i += 1
+            }
+            out.push_bytes(bytes[from..i])
+            continue
+        }
+        d.step(bytes[i], d.at + i, mut out)
+        i += 1
+    }
+    d.at += bytes.len
+}
+
+/// What looked like the start of a byte order mark was not one: it is text.
+fn Decoder.no_bom(mut d: Decoder, mut out: std.bytes.Bytes) {
+    d.bom_done = true
+    let k: u64 = 0
+    while k < d.bom_seen {
+        let b = d.bom[k]
+        d.step(b, k, mut out)
+        k += 1
+    }
+}
+
+fn Decoder.end(mut d: Decoder, mut out: std.bytes.Bytes) {
+    if !d.bom_done && d.bom_seen < d.bom.len() {
+        d.no_bom(mut out)
+    }
+    d.bom_done = true
+    if !d.idle() {
+        let start = d.start
+        d.clear()
+        d.bad(start, mut out)
+    }
+}
+
+/// An error in the bytes that start at `at`.
+fn Decoder.bad(mut d: Decoder, at: u64, mut out: std.bytes.Bytes) {
+    d.errors += 1
+    if d.first_error is .None {
+        d.first_error = .Some(at)
+    }
+    let _ = out.push_scalar(0xFFFD)
+}
+
+/// Takes the byte `b` that is at `at` in the file. "Restoring" a byte, in the words of the
+/// standard, is taking it again.
+fn Decoder.step(mut d: Decoder, b: u8, at: u64, mut out: std.bytes.Bytes) {
+    match d.family {
+        .Utf8 => d.step_utf8(b, at, mut out),
+        .Utf16 => d.step_utf16(b, at, mut out),
+        .Single => {
+            if b < 0x80 {
+                out.push_byte(b)
+                return
+            }
+            let scalar = d.table[d.base + b.to_u64() - 0x80]
+            d.emit(scalar, at, mut out)
+        },
+        .Gb => d.step_gb(b, at, mut out),
+        _ => d.step_pair(b, at, mut out),
+    }
+}
+
+/// A code point of an index, or an error if it is 0.
+fn Decoder.emit(mut d: Decoder, scalar: u32, at: u64, mut out: std.bytes.Bytes) {
+    if scalar == 0 {
+        d.bad(at, mut out)
+    } else {
+        let _ = out.push_scalar(scalar)
+    }
+}
+
+fn Decoder.step_utf8(mut d: Decoder, b: u8, at: u64, mut out: std.bytes.Bytes) {
+    if d.needed == 0 {
+        d.start = at
+        if b < 0x80 {
+            out.push_byte(b)
+        } else if b >= 0xC2 && b <= 0xDF {
+            d.needed = 1
+            d.bits = (b & 0x1F).to_u32()
+        } else if b >= 0xE0 && b <= 0xEF {
+            if b == 0xE0 {
+                d.lower = 0xA0
+            }
+            if b == 0xED {
+                d.upper = 0x9F
+            }
+            d.needed = 2
+            d.bits = (b & 0x0F).to_u32()
+        } else if b >= 0xF0 && b <= 0xF4 {
+            if b == 0xF0 {
+                d.lower = 0x90
+            }
+            if b == 0xF4 {
+                d.upper = 0x8F
+            }
+            d.needed = 3
+            d.bits = (b & 0x07).to_u32()
+        } else {
+            d.bad(at, mut out)
+        }
+        return
+    }
+    if b < d.lower || b > d.upper {
+        let start = d.start
+        d.clear()
+        d.bad(start, mut out)
+        d.step_utf8(b, at, mut out)
+        return
+    }
+    d.lower = 0x80
+    d.upper = 0xBF
+    d.bits = (d.bits << 6) | (b & 0x3F).to_u32()
+    d.needed -= 1
+    if d.needed == 0 {
+        let _ = out.push_scalar(d.bits)
+    }
+}
+
+fn Decoder.step_utf16(mut d: Decoder, b: u8, at: u64, mut out: std.bytes.Bytes) {
+    let .Some(other) = d.half else {
+        d.half = .Some(b)
+        if d.surrogate == 0 {
+            d.start = at
+        }
+        return
+    }
+    d.half = .None
+    let unit = if d.big_endian { (other.to_u32() << 8) | b.to_u32() } else { (b.to_u32() << 8) | other.to_u32() }
+    if d.surrogate != 0 {
+        let leading = d.surrogate
+        d.surrogate = 0
+        if unit >= 0xDC00 && unit <= 0xDFFF {
+            let _ = out.push_scalar(0x10000 + ((leading - 0xD800) << 10) + (unit - 0xDC00))
+            return
+        }
+        // The unit after a lone leading surrogate is read as a new one.
+        let start = d.start
+        d.bad(start, mut out)
+        d.start = at - 1
+    }
+    if unit >= 0xD800 && unit <= 0xDBFF {
+        d.surrogate = unit
+    } else if unit >= 0xDC00 && unit <= 0xDFFF {
+        d.bad(at - 1, mut out)
+    } else {
+        let _ = out.push_scalar(unit)
+    }
+}
+
+fn in_range(b: u8, lo: u8, hi: u8) -> bool {
+    b >= lo && b <= hi
+}
+
+/// GBK and gb18030, which decode alike.
+fn Decoder.step_gb(mut d: Decoder, b: u8, at: u64, mut out: std.bytes.Bytes) {
+    let start = d.start
+    if d.third != 0 {
+        let first = d.first
+        let second = d.second
+        let third = d.third
+        d.clear()
+        if !in_range(b, '0', '9') {
+            d.bad(start, mut out)
+            d.step_gb(second, start + 1, mut out)
+            d.step_gb(third, start + 2, mut out)
+            d.step_gb(b, at, mut out)
+            return
+        }
+        let pointer = (first - 0x81).to_u32() * 12600 + (second - '0').to_u32() * 1260
+            + (third - 0x81).to_u32() * 10 + (b - '0').to_u32()
+        let scalar = range_scalar(d.extra, pointer)
+        d.emit(scalar, start, mut out)
+        return
+    }
+    if d.second != 0 {
+        if in_range(b, 0x81, 0xFE) {
+            d.third = b
+            return
+        }
+        let second = d.second
+        d.clear()
+        d.bad(start, mut out)
+        d.step_gb(second, start + 1, mut out)
+        d.step_gb(b, at, mut out)
+        return
+    }
+    if d.first != 0 {
+        if in_range(b, '0', '9') {
+            d.second = b
+            return
+        }
+        let row = (d.first - 0x81).to_u64() * 190
+        d.first = 0
+        let scalar: u32 = 0
+        if in_range(b, 0x40, 0x7E) || in_range(b, 0x80, 0xFE) {
+            scalar = d.table[row + (b - (if b < 0x7F { 0x40u8 } else { 0x41u8 })).to_u64()]
+        }
+        d.emit(scalar, start, mut out)
+        if scalar == 0 && b < 0x80 {
+            d.step_gb(b, at, mut out)
+        }
+        return
+    }
+    if b < 0x80 {
+        out.push_byte(b)
+    } else if b == 0x80 {
+        let _ = out.push_scalar(0x20AC)
+    } else if b == 0xFF {
+        d.bad(at, mut out)
+    } else {
+        d.first = b
+        d.start = at
+    }
+}
+
+/// The code point of a four-byte sequence of gb18030, or 0. `ranges` has the pointers in its
+/// first half and their code points in the second.
+fn range_scalar(ranges: Vec<u32>, pointer: u32) -> u32 {
+    if (pointer > 39419 && pointer < 189000) || pointer > 1237575 {
+        return 0
+    }
+    if pointer == 7457 {
+        return 0xE7C7
+    }
+    let half = ranges.len() / 2
+    let k = last_up_to(ranges, 0, half, pointer)
+    ranges[half + k] + (pointer - ranges[k])
+}
+
+/// Whether `b` starts a character of two bytes, or three in EUC-JP.
+fn Decoder.is_leading(d: Decoder, b: u8) -> bool {
+    match d.family {
+        .ShiftJis => in_range(b, 0x81, 0x9F) || in_range(b, 0xE0, 0xFC),
+        .EucJp => b == 0x8E || b == 0x8F || in_range(b, 0xA1, 0xFE),
+        _ => in_range(b, 0x81, 0xFE),
+    }
+}
+
+/// Shift_JIS, EUC-JP, Big5 and EUC-KR.
+fn Decoder.step_pair(mut d: Decoder, b: u8, at: u64, mut out: std.bytes.Bytes) {
+    if d.first == 0 {
+        if b < 0x80 {
+            out.push_byte(b)
+        } else if d.family == .ShiftJis && b == 0x80 {
+            let _ = out.push_scalar(0x80)
+        } else if d.family == .ShiftJis && in_range(b, 0xA1, 0xDF) {
+            let _ = out.push_scalar(0xFF61 + (b - 0xA1).to_u32())
+        } else if d.is_leading(b) {
+            d.first = b
+            d.start = at
+        } else {
+            d.bad(at, mut out)
+        }
+        return
+    }
+    let leading = d.first
+    if d.family == .EucJp && leading == 0x8F && !d.jis0212 && in_range(b, 0xA1, 0xFE) {
+        d.jis0212 = true
+        d.first = b
+        return
+    }
+    let start = d.start
+    let jis0212 = d.jis0212
+    d.clear()
+    let scalar: u32 = 0
+    match d.family {
+        .ShiftJis => {
+            if in_range(b, 0x40, 0x7E) || in_range(b, 0x80, 0xFC) {
+                let row = (leading - (if leading < 0xA0 { 0x81u8 } else { 0xC1u8 })).to_u64()
+                let pointer = row * 188 + (b - (if b < 0x7F { 0x40u8 } else { 0x41u8 })).to_u64()
+                if pointer >= 8836 && pointer <= 10715 {
+                    // The user-defined characters of Windows.
+                    scalar = 0xE000 + (pointer - 8836).to_u32()
+                } else if pointer < d.table.len() {
+                    scalar = d.table[pointer]
+                }
+            }
+        },
+        .EucJp => {
+            if leading == 0x8E && !jis0212 {
+                if in_range(b, 0xA1, 0xDF) {
+                    scalar = 0xFF61 + (b - 0xA1).to_u32()
+                }
+            } else if leading >= 0xA1 && in_range(b, 0xA1, 0xFE) {
+                let pointer = (leading - 0xA1).to_u64() * 94 + (b - 0xA1).to_u64()
+                if !jis0212 {
+                    scalar = d.table[pointer]
+                } else if pointer < d.extra.len() {
+                    scalar = d.extra[pointer]
+                }
+            }
+        },
+        .Big5 => {
+            if in_range(b, 0x40, 0x7E) || in_range(b, 0xA1, 0xFE) {
+                let pointer = (leading - 0x81).to_u64() * 157 + (b - (if b < 0x7F { 0x40u8 } else { 0x62u8 })).to_u64()
+                // Four places have two code points: Ê or ê and a combining mark.
+                if pointer == 1133 || pointer == 1135 || pointer == 1164 || pointer == 1166 {
+                    let _ = out.push_scalar(if pointer < 1164 { 0xCAu32 } else { 0xEAu32 })
+                    let _ = out.push_scalar(if pointer == 1133 || pointer == 1164 { 0x304u32 } else { 0x30Cu32 })
+                    return
+                }
+                if pointer < d.table.len() {
+                    scalar = d.table[pointer]
+                }
+            }
+        },
+        _ => {
+            if in_range(b, 0x41, 0xFE) {
+                let pointer = (leading - 0x81).to_u64() * 190 + (b - 0x41).to_u64()
+                if pointer < d.table.len() {
+                    scalar = d.table[pointer]
+                }
+            }
+        },
+    }
+    d.emit(scalar, start, mut out)
+    if scalar == 0 && b < 0x80 {
+        out.push_byte(b)
+    }
+}

@@ -1,0 +1,499 @@
+namespace textcodec
+
+fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in text.split(" ") {
+        if word.len() > 0 {
+            let _ = out.push_hex_decoded(word) ?? 0
+        }
+    }
+    out
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+/// `bytes` decode to `text` with `errors` errors.
+fn reads(enc: Encoding, bytes: str, text: str, errors: u64) -> bool {
+    let d = decode(hex(bytes), enc)
+    d.text == text && d.errors == errors && d.had_errors() == (errors > 0) && d.first_error.is_some() == (errors > 0)
+}
+
+/// `text` encodes to `bytes`, which decode to `text`.
+fn both(enc: Encoding, text: str, bytes: str) -> bool {
+    same(encode(text, enc) ?? [], hex(bytes)) && reads(enc, bytes, text, 0)
+}
+
+fn fnv(start: u64, bytes: [u8]) -> u64 {
+    let h = start
+    for b in bytes {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100000001B3)
+    }
+    h
+}
+
+const FNV_START: u64 = 0xCBF29CE484222325
+
+/// Every two bytes there are, each with a line feed after.
+fn pairs() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u32 = 0
+    while i < 65536 {
+        out.push((i >> 8).to_u8())
+        out.push((i & 0xFF).to_u8())
+        out.push('\n')
+        i += 1
+    }
+    out
+}
+
+/// 0x8F and two bytes from 0xA0, with a line feed after.
+fn triples() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let a: u32 = 0xA0
+    while a < 0x100 {
+        let b: u32 = 0xA0
+        while b < 0x100 {
+            out.push(0x8F)
+            out.push(a.to_u8())
+            out.push(b.to_u8())
+            out.push('\n')
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+/// One in 13 of the four-byte sequences of gb18030.
+fn quads() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let p: u32 = 0
+    while p < 126 * 12600 {
+        out.push((p / 12600 + 0x81).to_u8())
+        out.push((p % 12600 / 1260 + 0x30).to_u8())
+        out.push((p % 1260 / 10 + 0x81).to_u8())
+        out.push((p % 10 + 0x30).to_u8())
+        p += 13
+    }
+    out
+}
+
+fn is_single(e: Encoding) -> bool {
+    e.family() == .Single
+}
+
+test "every two bytes decode as the standard says" {
+    let input = pairs()
+    for v in vectors() {
+        let d = decode(input, v.enc)
+        assert d.errors == v.errors
+        assert fnv(FNV_START, d.text) == v.text
+    }
+}
+
+test "the longer sequences decode as the standard says" {
+    let three = decode(triples(), .EucJp)
+    assert three.errors == THREE.1
+    assert fnv(FNV_START, three.text) == THREE.0
+    let four = decode(quads(), .Gb18030)
+    assert four.errors == FOUR.1
+    assert fnv(FNV_START, four.text) == FOUR.0
+}
+
+/// The code points from U+0080 to U+2FFFF that an encoding holds, each with its bytes, are the
+/// ones of the standard.
+fn repertoire(singles: bool) -> bool {
+    let bytes: Vec<u8> = []
+    let text: Vec<u8> = []
+    for v in vectors() {
+        if is_single(v.enc) != singles {
+            continue
+        }
+        let e = Encoder.new(v.enc)
+        let h = FNV_START
+        let held: u64 = 0
+        let c: u32 = 0x80
+        while c < 0x30000 {
+            bytes.clear()
+            if (c < 0xD800 || c > 0xDFFF) && e.put(c, mut bytes) {
+                text.clear()
+                let _ = text.push_scalar(c)
+                h = fnv(fnv(h, text), bytes)
+                held += 1
+            }
+            c += 1
+        }
+        if held != v.held || h != v.bytes {
+            return false
+        }
+    }
+    true
+}
+
+test "single-byte encodings hold what the standard says" {
+    assert repertoire(true)
+}
+
+test "multi-byte encodings hold what the standard says" {
+    assert repertoire(false)
+}
+
+test "every byte of a single-byte encoding round-trips" {
+    for v in vectors() {
+        if !is_single(v.enc) {
+            continue
+        }
+        let e = Encoder.new(v.enc)
+        let d = Decoder.new(v.enc)
+        let b: u32 = 0
+        while b < 256 {
+            let one = [b.to_u8()]
+            d.reset()
+            let text = d.feed(one)
+            if d.errors() == 0 {
+                assert same(e.encode(text) ?? [], one)
+            } else {
+                assert text == "\u{fffd}"
+            }
+            b += 1
+        }
+    }
+}
+
+/// Every character that a multi-byte encoding holds comes back, but for its substitutions.
+test "every character of a multi-byte encoding round-trips" {
+    for v in vectors() {
+        if is_single(v.enc) {
+            continue
+        }
+        let e = Encoder.new(v.enc)
+        let text = std.bytes.Bytes.new()
+        let expected = std.bytes.Bytes.new()
+        let c: u32 = 0
+        while c < 0x110000 {
+            if e.can_encode(c) {
+                let _ = text.push_scalar(c)
+                let _ = expected.push_scalar(e.substitute(c))
+            }
+            // Of the planes past the third only gb18030 has any: a sample will do.
+            c += if c >= 0x30000 && c < 0x10FF00 { 251u32 } else { 1u32 }
+        }
+        let bytes = e.encode(text.into_str_lossy()) ?? []
+        let d = decode(bytes, v.enc)
+        assert d.errors == 0
+        assert d.text == expected.into_str_lossy()
+    }
+}
+
+test "known samples" {
+    assert both(.Windows1252, "Año “5 €” — ½", "41 F1 6F 20 93 35 20 80 94 20 97 20 BD")
+    assert both(.Iso8859_15, "5 € œuvre", "35 20 A4 20 BD 75 76 72 65")
+    assert both(.Windows1250, "Žluťoučký kůň", "8E 6C 75 9D 6F 75 E8 6B FD 20 6B F9 F2")
+    assert both(.Iso8859_2, "Žluťoučký kůň", "AE 6C 75 BB 6F 75 E8 6B FD 20 6B F9 F2")
+    assert both(.Windows1251, "Привет", "CF F0 E8 E2 E5 F2")
+    assert both(.Koi8R, "Привет", "F0 D2 C9 D7 C5 D4")
+    assert both(.Ibm866, "Привет", "8F E0 A8 A2 A5 E2")
+    assert both(.Windows1253, "Γειά", "C3 E5 E9 DC")
+    assert both(.Windows1254, "İğş", "DD F0 FE")
+    assert both(.Windows1255, "שלום", "F9 EC E5 ED")
+    assert both(.Windows1256, "سلام", "D3 E1 C7 E3")
+    assert both(.Windows1257, "Ačiū", "41 E8 69 FB")
+    assert both(.Windows1258, "đơn", "F0 F5 6E")
+    assert both(.Windows874, "ไทย", "E4 B7 C2")
+    assert both(.Macintosh, "café", "63 61 66 8E")
+    assert both(.ShiftJis, "日本語 テスト ｱ", "93 FA 96 7B 8C EA 20 83 65 83 58 83 67 20 B1")
+    assert both(.EucJp, "日本語 ｱ", "C6 FC CB DC B8 EC 20 8E B1")
+    assert both(.Gbk, "中文 €", "D6 D0 CE C4 20 80")
+    assert both(.Gb18030, "中文 € 😀 ë", "D6 D0 CE C4 20 A2 E3 20 94 39 FC 36 20 81 30 8A 35")
+    assert both(.Big5, "中文 十", "A4 A4 A4 E5 20 A4 51")
+    assert both(.EucKr, "한국어 똠", "C7 D1 B1 B9 BE EE 20 8C 63")
+    // EUC-JP reads JIS X 0212 and doesn't write it.
+    assert reads(.EucJp, "8F B0 A1", "丂", 0)
+    assert !Encoder.new(.EucJp).can_encode(0x4E02)
+    // Two code points for one place of Big5, and one past U+FFFF.
+    assert reads(.Big5, "88 62 88 64 88 A3 88 A5", "Ê̄Ê̌ê̄ê̌", 0)
+    assert reads(.Big5, "87 45", "𧉧", 0)
+}
+
+test "UTF-16 with surrogate pairs" {
+    assert both(.Utf16Le { bom: false }, "a€😀", "61 00 AC 20 3D D8 00 DE")
+    assert both(.Utf16Be { bom: false }, "a€😀", "00 61 20 AC D8 3D DE 00")
+    assert both(.Utf16Le { bom: true }, "a", "FF FE 61 00")
+    assert both(.Utf16Be { bom: true }, "a", "FE FF 00 61")
+    // Lone surrogates, and an odd byte at the end.
+    assert reads(.Utf16Le { bom: false }, "3D D8 61 00", "\u{fffd}a", 1)
+    assert reads(.Utf16Le { bom: false }, "00 DE 61 00", "\u{fffd}a", 1)
+    assert reads(.Utf16Be { bom: false }, "D8 3D D8 3D DE 00", "\u{fffd}😀", 1)
+    assert reads(.Utf16Be { bom: false }, "00 61 D8 3D", "a\u{fffd}", 1)
+    assert reads(.Utf16Be { bom: false }, "00 61 00", "a\u{fffd}", 1)
+    assert reads(.Utf16Be { bom: false }, "00 61 D8 3D 00", "a\u{fffd}", 1)
+}
+
+test "the byte order mark is dropped and put back" {
+    assert both(.Utf8 { bom: true }, "ñ", "EF BB BF C3 B1")
+    assert both(.Utf8 { bom: true }, "", "EF BB BF")
+    // Asked for but missing, or cut: what there is, is text.
+    assert reads(.Utf8 { bom: true }, "C3 B1", "ñ", 0)
+    assert reads(.Utf8 { bom: true }, "EF BB", "\u{fffd}", 1)
+    assert reads(.Utf8 { bom: true }, "EF BB BE 61", "\u{fefe}a", 0)
+    assert reads(.Utf16Le { bom: true }, "FF 61", "懿", 0)
+    // Not asked for: it stays, and only the first one is a mark.
+    assert reads(.Utf8 { bom: false }, "EF BB BF 61", "\u{feff}a", 0)
+    assert reads(.Utf8 { bom: true }, "EF BB BF EF BB BF 61", "\u{feff}a", 0)
+    for e in choices() {
+        let file = encode("", e) ?? [1u8]
+        assert same(file, e.bom())
+        assert file.len() == 0 || detect(file) == e
+    }
+}
+
+test "invalid UTF-8 gives one mark for each maximal part" {
+    let e: Encoding = .Utf8 { bom: false }
+    assert reads(e, "61 80 62", "a\u{fffd}b", 1)
+    assert reads(e, "C0 AF", "\u{fffd}\u{fffd}", 2)
+    assert reads(e, "E0 80 80", "\u{fffd}\u{fffd}\u{fffd}", 3)
+    assert reads(e, "ED A0 80", "\u{fffd}\u{fffd}\u{fffd}", 3)
+    assert reads(e, "F0 9F 98 61", "\u{fffd}a", 1)
+    assert reads(e, "F0 9F 98 C3 B1", "\u{fffd}ñ", 1)
+    assert reads(e, "F4 90 80 80", "\u{fffd}\u{fffd}\u{fffd}\u{fffd}", 4)
+    assert reads(e, "F1 80 80 E1 80 C2", "\u{fffd}\u{fffd}\u{fffd}", 3)
+    assert reads(e, "61 E2 82", "a\u{fffd}", 1)
+}
+
+test "invalid and cut multi-byte text" {
+    // An ASCII byte after a bad leading one is not lost.
+    for e in [Encoding.ShiftJis, Encoding.Gbk, Encoding.Gb18030, Encoding.Big5] {
+        assert reads(e, "82 0A 61", "\u{fffd}\na", 1)
+    }
+    assert reads(.EucJp, "B0 0A 8F B0 0A 8E 41", "\u{fffd}\n\u{fffd}\n\u{fffd}A", 3)
+    assert reads(.EucKr, "B0 0A 61", "\u{fffd}\na", 1)
+    for e in [Encoding.ShiftJis, Encoding.EucJp, Encoding.Gbk, Encoding.Gb18030, Encoding.Big5, Encoding.EucKr] {
+        assert reads(e, "61 E0", "a\u{fffd}", 1)
+        assert reads(e, "FF 61", "\u{fffd}a", 1)
+    }
+    assert reads(.EucJp, "8F B0", "\u{fffd}", 1)
+    // Broken four-byte sequences are read again from their second byte.
+    assert reads(.Gb18030, "81 30", "\u{fffd}", 1)
+    assert reads(.Gb18030, "81 30 81", "\u{fffd}", 1)
+    assert reads(.Gb18030, "81 30 61", "\u{fffd}0a", 1)
+    assert reads(.Gb18030, "81 30 D6 D0", "\u{fffd}0中", 1)
+    assert reads(.Gb18030, "FE 39 FE 39", "\u{fffd}", 1)
+    assert reads(.Gb18030, "E3 32 9A 35", "\u{10ffff}", 0)
+    assert reads(.Gb18030, "E3 32 9A 36", "\u{fffd}", 1)
+}
+
+test "the first error says where it is" {
+    assert decode(hex("61 0A 62 81 FF"), .Windows1252).first_error is .None
+    assert (decode(hex("61 0A D2 62 D2"), .Windows1253).first_error ?? 99) == 2
+    assert (decode(hex("61 F0 9F 98 61 FF"), .Utf8 { bom: false }).first_error ?? 99) == 1
+    assert (decode(hex("EF BB BF 61 FF"), .Utf8 { bom: true }).first_error ?? 99) == 4
+    assert (decode(hex("61 00 3D D8 61 00"), .Utf16Le { bom: false }).first_error ?? 99) == 2
+    assert (decode(hex("61 81 30 81"), .Gb18030).first_error ?? 99) == 1
+    assert (decode(hex("61 8F B0"), .EucJp).first_error ?? 99) == 1
+}
+
+/// Fed in two parts cut at any byte, and byte by byte, a file decodes as it does whole.
+fn splits(e: Encoding, bytes: [u8]) -> bool {
+    let whole = decode(bytes, e)
+    let first = whole.first_error ?? 9999
+    let d = Decoder.new(e)
+    let cut: u64 = 0
+    while cut <= bytes.len {
+        d.reset()
+        let text: str = d.feed(bytes[0..cut])
+        text.push(d.feed(bytes[cut..bytes.len]))
+        text.push(d.finish())
+        if text != whole.text || d.errors() != whole.errors || (d.first_error() ?? 9999) != first {
+            return false
+        }
+        cut += 1
+    }
+    d.reset()
+    let text: str = ""
+    let i: u64 = 0
+    while i < bytes.len {
+        text.push(d.feed(bytes[i..i + 1]))
+        i += 1
+    }
+    text.push(d.finish())
+    text == whole.text && d.errors() == whole.errors && (d.first_error() ?? 9999) == first
+}
+
+test "a file split at every byte decodes the same" {
+    let good = "Año 5 – Привет, 日本語 中文 한국어 😀\nline 2 Ê\n"
+    let noise = hex("EF BB BF 61 F0 9F 98 C3 B1 81 30 81 30 81 30 D6 D0 8F B0 A1 8E B1 82 0A E3 32 9A 35 88 62 FE FF 3D D8 00 DE D8 3D 61 E2 82")
+    let list = choices()
+    list.push(.Utf16Le { bom: false })
+    list.push(.Utf16Be { bom: false })
+    for e in list {
+        let coder = Encoder.new(e)
+        // The part of the text that the encoding holds.
+        let bytes = e.bom()
+        for c in good.chars() {
+            let _ = coder.put(c, mut bytes)
+        }
+        assert bytes.len() >= 20
+        assert !decode(bytes, e).had_errors()
+        assert splits(e, bytes)
+        assert splits(e, noise)
+        assert splits(e, noise.view_of()[1..noise.len()])
+        assert splits(e, noise.view_of()[0..noise.len() - 1])
+    }
+}
+
+/// The failure of encoding `text`; one of an empty place if it didn't fail.
+fn refused(text: str, e: Encoding) -> Unencodable {
+    try {
+        let _ = encode(text, e)?
+        Unencodable { encoding: e, scalar: 0, at: 0, line: 0, column: 0 }
+    } catch {
+        Unencodable { encoding, scalar, at, line, column } => Unencodable { encoding, scalar, at, line, column }
+    }
+}
+
+test "a character the encoding lacks is refused by name and place" {
+    let u = refused("price: 5 Kč, π", .Iso8859_2)
+    assert u.scalar == 0x3C0 && u.at == 14 && u.line == 1 && u.column == 14
+    assert u.message() == "ISO-8859-2 can't hold \"π\" (U+03C0), at line 1, column 14"
+    let second = refused("ñ\nñañ😀", .Windows1252)
+    assert second.scalar == 0x1F600 && second.line == 2 && second.column == 4 && second.at == 8
+    assert second.message() == "windows-1252 can't hold \"😀\" (U+1F600), at line 2, column 4"
+    assert refused("\u{80}", .Koi8R).message() == "KOI8-R can't hold (U+0080), at line 1, column 1"
+    assert refused("한", .Big5).scalar == 0xD55C
+    assert refused("😀", .Gbk).scalar == 0x1F600
+    // The standard gives this private character no bytes.
+    assert refused("\u{e5e5}", .Gb18030).scalar == 0xE5E5
+    // Nothing is out of reach of Unicode.
+    for e in [Encoding.Utf8 { bom: false }, Encoding.Utf16Le { bom: false }, Encoding.Utf16Be { bom: true }] {
+        assert refused("π😀\u{10ffff}", e).line == 0
+    }
+}
+
+test "all the characters the encoding lacks, up to a limit" {
+    let e = Encoder.new(.Iso8859_2)
+    let all = e.unencodable("π a\nbπ€", 10)
+    assert all.len() == 3
+    assert all[0].at == 0 && all[1].line == 2 && all[1].column == 2 && all[2].scalar == 0x20AC && all[2].column == 3
+    assert e.unencodable("πππ", 2).len() == 2
+    assert e.unencodable("abc", 2).len() == 0
+    assert e.can_encode('a') && !e.can_encode(0x3C0) && !e.can_encode(0xD800) && !e.can_encode(0x110000)
+}
+
+test "the substitutions of the standard are told" {
+    let e = Encoder.new(.ShiftJis)
+    let list = e.substitutions("a¥b‾−", 10)
+    assert list.len() == 3
+    assert list[0].scalar == 0xA5 && list[0].becomes == '\\' && list[0].at == 1
+    assert list[1].becomes == '~' && list[2].becomes == 0xFF0D
+    assert same(e.encode("¥") ?? [], hex("5C"))
+    assert Encoder.new(.Gbk).substitutions("\u{e81e}", 10)[0].becomes == 0x9FB4
+    assert Encoder.new(.Windows1252).substitutions("¥", 10).len() == 0
+}
+
+test "text in parts" {
+    let e = Encoder.new(.Utf16Le { bom: true })
+    let out = e.encoding().bom()
+    assert try { e.append("a", mut out)?; e.append("b", mut out)?; true } catch { _ => false }
+    assert same(out, hex("FF FE 61 00 62 00"))
+}
+
+test "detects and round-trips each encoding" {
+    let text = "Año café — ½\nline 2\n"
+    let held: u64 = 0
+    for e in choices() {
+        if refused(text, e).line > 0 {
+            // Code pages without these letters refuse instead of mangling them.
+            assert e.slot() > 2
+            continue
+        }
+        held += 1
+        let d = decode(encode(text, e) ?? [], e)
+        assert d.text == text && !d.had_errors()
+    }
+    assert held >= 5
+    let none: Encoding = .Utf8 { bom: false }
+    assert detect("plain ascii") == none
+    assert detect("") == none
+    for e in [Encoding.Utf8 { bom: true }, Encoding.Utf16Le { bom: true }, Encoding.Utf16Be { bom: true }] {
+        assert detect(encode(text, e) ?? []) == e
+    }
+    for e in [Encoding.Utf16Le { bom: false }, Encoding.Utf16Be { bom: false }] {
+        assert detect(encode("hello world", e) ?? []) == e
+    }
+    // Invalid UTF-8 is legacy text.
+    let old = encode(text, .Windows1252) ?? []
+    assert detect(old) == .Windows1252
+    assert decode(old, detect(old)).text == text
+}
+
+test "a character cut by the end of a sample is still UTF-8" {
+    let utf8: Encoding = .Utf8 { bom: false }
+    let bytes: [u8] = "añ€😀"
+    let n: u64 = 0
+    while n <= bytes.len {
+        assert detect(bytes[0..n]) == utf8
+        n += 1
+    }
+    // So is a whole file whose only such byte is its last one; decoding it then tells.
+    assert detect(hex("61 F1")) == utf8 && decode(hex("61 F1"), utf8).had_errors()
+    assert detect(hex("61 E0 80")) == .Windows1252
+    assert detect(hex("61 F5")) == .Windows1252
+    assert detect(hex("E9 61")) == .Windows1252
+}
+
+test "UTF-16 without a mark needs zeros on one side, and enough bytes" {
+    assert detect(hex("61 00 62 00 63 00")) == .Utf8 { bom: false }
+    assert detect(hex("61 00 62 00 63 00 64 00")) == .Utf16Le { bom: false }
+    assert detect(hex("61 00 62 00 63 00 64 00 65")) == .Utf16Le { bom: false }
+    assert detect(hex("00 61 00 62 00 63 00 64")) == .Utf16Be { bom: false }
+    // 7 of 10 pairs are enough, 6 are not, and none may be the other way round.
+    let start = "61 00 61 00 61 00 61 00 61 00 61 00 "
+    assert detect(hex("${start}61 00 16 04 16 04 16 04")) == .Utf16Le { bom: false }
+    assert detect(hex("${start}16 04 16 04 16 04 16 04")) != .Utf16Le { bom: false }
+    assert detect(hex("${start}61 00 61 00 61 00 00 61")) != .Utf16Le { bom: false }
+}
+
+test "binary is told from UTF-16 text" {
+    assert looks_binary(hex("7F 45 4C 46 02 01 01 00 00 00 00 00 00 00 00 00"))
+    assert !looks_binary(encode("plain text, long enough", .Utf16Le { bom: false }) ?? [])
+    assert !looks_binary(encode("€", .Utf16Be { bom: true }) ?? [])
+    assert !looks_binary("just text")
+    assert !looks_binary("")
+}
+
+test "names, labels and languages" {
+    let list = choices()
+    assert list.len() == 25
+    assert list[0].title() == "UTF-8" && list[1].title() == "UTF-8 BOM" && list[2].title() == "UTF-16 LE"
+    assert list[1].name() == "UTF-8" && list[2].name() == "UTF-16LE"
+    assert list[4].description() == "windows-1252  ·  Western"
+    assert list[19].description() == "Shift_JIS  ·  Japanese"
+    for e in list {
+        assert (from_label(e.name()) ?? .Big5) == e.with_bom(false)
+        for label in e.labels() {
+            assert (from_label(label) ?? .Big5) == e.with_bom(false)
+        }
+    }
+    assert (from_label(" \tLatin1\n") ?? .Big5) == .Windows1252
+    assert (from_label("utf-16") ?? .Big5) == .Utf16Le { bom: false }
+    assert (from_label("tis-620") ?? .Big5) == .Windows874
+    assert from_label("Big5-HKSCS") is .Some(_)
+    assert (from_label("GB2312") ?? .Big5) == .Gbk
+    for unknown in ["", " ", "iso-8859-7", "utf-7", "utf 8", "replacement"] {
+        assert from_label(unknown) is .None
+    }
+}
+
+/// The example of the README.
+fn untab(file: [u8]) -> Vec<u8> fails { Unencodable } {
+    let encoding = detect(file)
+    let opened = decode(file, encoding)
+    encode(opened.text.replace("\t", "    "), encoding)?
+}
+
+test "a file edited keeps its encoding" {
+    assert same(untab(hex("FF FE 09 00 F1 00")) ?? [], hex("FF FE 20 00 20 00 20 00 20 00 F1 00"))
+    assert same(untab(hex("F1 09")) ?? [], hex("F1 20 20 20 20"))
+}

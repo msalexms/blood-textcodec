@@ -1,0 +1,169 @@
+/// The packed indexes, unpacked when a codec that needs them is made. The format is described
+/// in tools/generate.py.
+namespace textcodec
+
+const CLASSES: u32 = 19
+const SYMBOLS: u64 = 76
+
+/// Reads bits of a packed string, whose every two characters are 13 of them.
+struct Bits {
+    at: u64
+    held: u64
+    count: u64
+}
+
+fn digit(c: u8) -> u64 {
+    match c {
+        '~' => 57,
+        '!' => 1,
+        _ => (c - '#').to_u64(),
+    }
+}
+
+fn Bits.take(mut r: Bits, src: [u8], n: u64) -> u32 {
+    while r.count < n {
+        r.held = (r.held << 13) | (digit(src[r.at]) * 91 + digit(src[r.at + 1]))
+        r.at += 2
+        r.count += 13
+    }
+    r.count -= n
+    let value = r.held >> r.count
+    r.held = r.held & ((1u64 << r.count) - 1)
+    value.to_u32()
+}
+
+/// The code points of an index by pointer, 0 where it has none.
+fn unpack(packed: str) -> Vec<u32> {
+    let src: [u8] = packed
+    let r = Bits { at: 0, held: 0, count: 0 }
+    let len = r.take(src, 16).to_u64()
+    let lengths: Vec<u32> = []
+    let counts: [u32; 16] = [0u32; 16]
+    while lengths.len() < SYMBOLS {
+        let l = r.take(src, 4)
+        lengths.push(l)
+        counts[l.to_u64()] += 1
+    }
+    // The symbols in the order of their codes.
+    let sorted: Vec<u32> = []
+    let l: u32 = 1
+    while l < 16 {
+        let s: u64 = 0
+        while s < SYMBOLS {
+            if lengths[s] == l {
+                sorted.push(s.to_u32())
+            }
+            s += 1
+        }
+        l += 1
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(len)
+    let prev: u32 = 0
+    while out.len() < len {
+        let code: u32 = 0
+        let first: u32 = 0
+        let index: u32 = 0
+        let size: u64 = 1
+        loop {
+            code = (code << 1) | r.take(src, 1)
+            let n = counts[size]
+            if code < first + n {
+                break
+            }
+            index += n
+            first = (first + n) << 1
+            size += 1
+        }
+        let symbol = sorted[(index + (code - first)).to_u64()]
+        let top = symbol % CLASSES
+        let n = (1u32 << top) | r.take(src, top.to_u64())
+        match symbol / CLASSES {
+            0 => {
+                while n > 0 {
+                    out.push(0)
+                    n -= 1
+                }
+            },
+            1 => {
+                while n > 0 {
+                    prev += 1
+                    out.push(prev)
+                    n -= 1
+                }
+            },
+            2 => {
+                prev = prev + 1 + n
+                out.push(prev)
+            },
+            _ => {
+                prev = prev + 1 - n
+                out.push(prev)
+            },
+        }
+    }
+    out
+}
+
+/// The way back from code points to pointers: a page for every 256 code points in use. A cell
+/// has the pointer plus one, or 0.
+struct Reverse {
+    pages: Vec<u16>
+    cells: Vec<u16>
+}
+
+const PAGES: u64 = 0x300
+
+fn Reverse.new() -> Reverse {
+    let pages: Vec<u16> = Vec.with_capacity<u16>(PAGES)
+    while pages.len() < PAGES {
+        pages.push(0)
+    }
+    // Page 0 stays empty, for all the code points of no page.
+    let r = Reverse { pages: move pages, cells: [] }
+    r.add_page()
+    r
+}
+
+fn Reverse.add_page(mut r: Reverse) {
+    let end = r.cells.len() + 256
+    while r.cells.len() < end {
+        r.cells.push(0)
+    }
+}
+
+/// Keeps the first pointer of a code point, or the last one if `replace`.
+fn Reverse.put(mut r: Reverse, scalar: u32, pointer: u64, replace: bool) {
+    let page = (scalar >> 8).to_u64()
+    if r.pages[page] == 0 {
+        r.pages[page] = (r.cells.len() / 256).to_u16()
+        r.add_page()
+    }
+    let cell = r.pages[page].to_u64() * 256 + (scalar & 0xFF).to_u64()
+    if replace || r.cells[cell] == 0 {
+        r.cells[cell] = (pointer + 1).to_u16()
+    }
+}
+
+fn Reverse.get(r: Reverse, scalar: u32) -> Option<u32> {
+    let page = (scalar >> 8).to_u64()
+    if page >= PAGES {
+        return .None
+    }
+    let cell = r.cells[r.pages[page].to_u64() * 256 + (scalar & 0xFF).to_u64()]
+    if cell == 0 { .None } else { .Some(cell.to_u32() - 1) }
+}
+
+/// The last of the ascending `values[from..to]` that is at most `x`; the first one if none is.
+fn last_up_to(values: Vec<u32>, from: u64, to: u64, x: u32) -> u64 {
+    let lo = from
+    let hi = to
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if values[mid] <= x {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

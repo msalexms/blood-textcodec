@@ -1,0 +1,316 @@
+/// Text encodings for an editor: tell the encoding of a file from its bytes, decode it to text
+/// and encode it back, after the WHATWG Encoding Standard. It does no I/O.
+///
+/// [[textcodec.detect]] gives an [[textcodec.Encoding]], which also says whether the file had a
+/// byte order mark, so that [[textcodec.encode]] puts it back.
+namespace textcodec
+
+/// How the bytes of a file map to text. `bom` is whether they start with a byte order mark:
+/// decoding drops it and encoding writes it.
+@derive(Copy, std.Eq)
+pub enum Encoding {
+    Utf8 { bom: bool }
+    Utf16Le { bom: bool }
+    Utf16Be { bom: bool }
+    Windows1252
+    Iso8859_15
+    Windows1250
+    Iso8859_2
+    Windows1251
+    Koi8R
+    Ibm866
+    Windows1253
+    Windows1254
+    Windows1255
+    Windows1256
+    Windows1257
+    Windows1258
+    Windows874
+    Macintosh
+    ShiftJis
+    EucJp
+    Gbk
+    Gb18030
+    Big5
+    EucKr
+}
+
+/// The encodings to offer in a menu, in order. UTF-16 is offered with a byte order mark, as
+/// little can be told of it without one.
+pub fn choices() -> Vec<Encoding> {
+    [
+        .Utf8 { bom: false }, .Utf8 { bom: true }, .Utf16Le { bom: true }, .Utf16Be { bom: true },
+        .Windows1252, .Iso8859_15, .Windows1250, .Iso8859_2, .Windows1251, .Koi8R, .Ibm866,
+        .Windows1253, .Windows1254, .Windows1255, .Windows1256, .Windows1257, .Windows1258,
+        .Windows874, .Macintosh, .ShiftJis, .EucJp, .Gbk, .Gb18030, .Big5, .EucKr,
+    ]
+}
+
+/// The place of an encoding in the lists of this package. The single-byte ones are together, in
+/// the order of their tables.
+fn Encoding.slot(e: Encoding) -> u64 {
+    match e {
+        .Utf8 { .. } => 0,
+        .Utf16Le { .. } => 1,
+        .Utf16Be { .. } => 2,
+        .Windows1252 => 3,
+        .Iso8859_15 => 4,
+        .Windows1250 => 5,
+        .Iso8859_2 => 6,
+        .Windows1251 => 7,
+        .Koi8R => 8,
+        .Ibm866 => 9,
+        .Windows1253 => 10,
+        .Windows1254 => 11,
+        .Windows1255 => 12,
+        .Windows1256 => 13,
+        .Windows1257 => 14,
+        .Windows1258 => 15,
+        .Windows874 => 16,
+        .Macintosh => 17,
+        .ShiftJis => 18,
+        .EucJp => 19,
+        .Gbk => 20,
+        .Gb18030 => 21,
+        .Big5 => 22,
+        .EucKr => 23,
+    }
+}
+
+/// How an encoding works, and so which code reads and writes it.
+@derive(Copy, std.Eq)
+enum Family {
+    Utf8
+    Utf16
+    Single
+    ShiftJis
+    EucJp
+    Gb
+    Big5
+    EucKr
+}
+
+fn Encoding.family(e: Encoding) -> Family {
+    match e {
+        .Utf8 { .. } => .Utf8,
+        .Utf16Le { .. } | .Utf16Be { .. } => .Utf16,
+        .ShiftJis => .ShiftJis,
+        .EucJp => .EucJp,
+        .Gbk | .Gb18030 => .Gb,
+        .Big5 => .Big5,
+        .EucKr => .EucKr,
+        _ => .Single,
+    }
+}
+
+/// The name in the Encoding Standard, which is also one of its labels: `UTF-16LE`,
+/// `windows-1252`, `Shift_JIS`. It says nothing of the byte order mark.
+pub fn Encoding.name(e: Encoding) -> str {
+    match e {
+        .Utf8 { .. } => "UTF-8",
+        .Utf16Le { .. } => "UTF-16LE",
+        .Utf16Be { .. } => "UTF-16BE",
+        .Windows1252 => "windows-1252",
+        .Iso8859_15 => "ISO-8859-15",
+        .Windows1250 => "windows-1250",
+        .Iso8859_2 => "ISO-8859-2",
+        .Windows1251 => "windows-1251",
+        .Koi8R => "KOI8-R",
+        .Ibm866 => "IBM866",
+        .Windows1253 => "windows-1253",
+        .Windows1254 => "windows-1254",
+        .Windows1255 => "windows-1255",
+        .Windows1256 => "windows-1256",
+        .Windows1257 => "windows-1257",
+        .Windows1258 => "windows-1258",
+        .Windows874 => "windows-874",
+        .Macintosh => "macintosh",
+        .ShiftJis => "Shift_JIS",
+        .EucJp => "EUC-JP",
+        .Gbk => "GBK",
+        .Gb18030 => "gb18030",
+        .Big5 => "Big5",
+        .EucKr => "EUC-KR",
+    }
+}
+
+/// A short name to show, as in a status bar: `UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `windows-1252`.
+pub fn Encoding.title(e: Encoding) -> str {
+    match e {
+        .Utf8 { bom } => if bom { "UTF-8 BOM" } else { "UTF-8" },
+        .Utf16Le { .. } => "UTF-16 LE",
+        .Utf16Be { .. } => "UTF-16 BE",
+        _ => e.name(),
+    }
+}
+
+/// The languages an encoding is for: `Western`, `Cyrillic`, `Japanese`.
+pub fn Encoding.languages(e: Encoding) -> str {
+    match e {
+        .Utf8 { .. } | .Utf16Le { .. } | .Utf16Be { .. } => "Unicode",
+        .Windows1252 | .Iso8859_15 => "Western",
+        .Windows1250 | .Iso8859_2 => "Central European",
+        .Windows1251 | .Koi8R | .Ibm866 => "Cyrillic",
+        .Windows1253 => "Greek",
+        .Windows1254 => "Turkish",
+        .Windows1255 => "Hebrew",
+        .Windows1256 => "Arabic",
+        .Windows1257 => "Baltic",
+        .Windows1258 => "Vietnamese",
+        .Windows874 => "Thai",
+        .Macintosh => "Mac Roman",
+        .ShiftJis | .EucJp => "Japanese",
+        .Gbk | .Gb18030 => "Simplified Chinese",
+        .Big5 => "Traditional Chinese",
+        .EucKr => "Korean",
+    }
+}
+
+/// The title and the languages, for a menu: `windows-1252  ·  Western`.
+pub fn Encoding.description(e: Encoding) -> str {
+    let out: str = e.title()
+    out.push("  ·  ")
+    out.push(e.languages())
+    out
+}
+
+/// Every label the standard gives an encoding, in lower case.
+pub fn Encoding.labels(e: Encoding) -> Vec<str> {
+    let slot = e.slot()
+    let n: u64 = 0
+    for line in LABELS.split("\n") {
+        if n == slot {
+            return line.split(" ")
+        }
+        n += 1
+    }
+    []
+}
+
+/// The encoding a label stands for, as the standard has it: without regard to case or to the
+/// spaces around it, `latin1` is windows-1252 and `utf-16` is UTF-16LE. `.None` for an unknown
+/// label and for an encoding this package doesn't have. The byte order mark comes as `false`.
+pub fn from_label(label: str) -> Option<Encoding> {
+    let wanted = lower_label(label)
+    let known = choices()
+    let slot: u64 = 0
+    for line in LABELS.split("\n") {
+        for word in line.split(" ") {
+            if word == wanted {
+                for e in known {
+                    if e.slot() == slot {
+                        return .Some(e.with_bom(false))
+                    }
+                }
+            }
+        }
+        slot += 1
+    }
+    .None
+}
+
+fn is_label_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C
+}
+
+fn lower_label(label: str) -> str {
+    let b: [u8] = label
+    let from: u64 = 0
+    let to = b.len
+    while from < to && is_label_space(b[from]) {
+        from += 1
+    }
+    while to > from && is_label_space(b[to - 1]) {
+        to -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for c in b[from..to] {
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The same encoding with or without a byte order mark. Only UTF-8 and UTF-16 have one.
+pub fn Encoding.with_bom(e: Encoding, bom: bool) -> Encoding {
+    match e {
+        .Utf8 { .. } => .Utf8 { bom },
+        .Utf16Le { .. } => .Utf16Le { bom },
+        .Utf16Be { .. } => .Utf16Be { bom },
+        _ => e,
+    }
+}
+
+/// The byte order mark a file in this encoding starts with; empty if none.
+pub fn Encoding.bom(e: Encoding) -> Vec<u8> {
+    match e {
+        .Utf8 { bom } => if bom { [0xEFu8, 0xBBu8, 0xBFu8] } else { [] },
+        .Utf16Le { bom } => if bom { [0xFFu8, 0xFEu8] } else { [] },
+        .Utf16Be { bom } => if bom { [0xFEu8, 0xFFu8] } else { [] },
+        _ => [],
+    }
+}
+
+/// What the bytes of a file are, from all of them or from the first ones: a byte order mark,
+/// UTF-16 without one, valid UTF-8, or else windows-1252. A character cut by the end is not
+/// taken for an error. The other encodings can't be told apart this way and are never returned.
+pub fn detect(bytes: [u8]) -> Encoding {
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return .Utf8 { bom: true }
+    }
+    if bytes.len >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return .Utf16Le { bom: true }
+    }
+    if bytes.len >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        return .Utf16Be { bom: true }
+    }
+    if utf16_without_bom(bytes) is .Some(e) {
+        return e
+    }
+    let whole = std.bytes.utf8_safe_prefix_len(bytes, bytes.len)
+    if std.bytes.is_valid_utf8(bytes[0..whole]) { .Utf8 { bom: false } } else { .Windows1252 }
+}
+
+/// UTF-16 without a byte order mark: at least 7 of every 10 pairs of the first 4096 bytes are
+/// a zero and another byte, always with the zero on the same side. Needs 8 bytes.
+fn utf16_without_bom(bytes: [u8]) -> Option<Encoding> {
+    let pairs = std.num.min(bytes.len, 4096) / 2
+    if pairs < 4 {
+        return .None
+    }
+    let le: u64 = 0
+    let be: u64 = 0
+    let i: u64 = 0
+    while i < pairs * 2 {
+        if bytes[i] == 0 && bytes[i + 1] != 0 {
+            be += 1
+        } else if bytes[i] != 0 && bytes[i + 1] == 0 {
+            le += 1
+        }
+        i += 2
+    }
+    if le * 10 >= pairs * 7 && be == 0 {
+        .Some(.Utf16Le { bom: false })
+    } else if be * 10 >= pairs * 7 && le == 0 {
+        .Some(.Utf16Be { bom: false })
+    } else {
+        .None
+    }
+}
+
+/// Whether the bytes are not text: a zero in the first 8192, unless they are UTF-16.
+pub fn looks_binary(bytes: [u8]) -> bool {
+    let head = bytes[0..std.num.min(bytes.len, 8192)]
+    let zero = false
+    for b in head {
+        if b == 0 {
+            zero = true
+        }
+    }
+    if !zero {
+        return false
+    }
+    match detect(head) {
+        .Utf16Le { .. } | .Utf16Be { .. } => false,
+        _ => true,
+    }
+}
