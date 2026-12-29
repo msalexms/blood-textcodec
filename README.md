@@ -2,7 +2,7 @@
 
 # blood-textcodec
 
-[![CI](https://github.com/msalexms/blood-textcodec/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-textcodec/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-textcodec?color=d3202f)](https://github.com/msalexms/blood-textcodec/releases) ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-d3202f) ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+[![CI](https://github.com/msalexms/blood-textcodec/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-textcodec/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-textcodec?color=d3202f)](https://github.com/msalexms/blood-textcodec/releases) ![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-d3202f) ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
 
 **Text encodings for Blood, made for editors.**
 
@@ -19,13 +19,13 @@ Tell the encoding of a file from its bytes, decode it to text, and encode it bac
 
 ## Install
 
-Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.1.0`](https://github.com/msalexms/blood-textcodec/tree/v0.1.0). Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.26. With Blood 0.0.23, use [`v0.1.1`](https://github.com/msalexms/blood-textcodec/tree/v0.1.1); with Blood 0.0.19, [`v0.1.0`](https://github.com/msalexms/blood-textcodec/tree/v0.1.0). Blood is pre-alpha, so expect this library to change with it.
 
 In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "textcodec", source: .Git { url: "https://github.com/msalexms/blood-textcodec", tag: "v0.1.1" } }
+    Dep { name: "textcodec", source: .Git { url: "https://github.com/msalexms/blood-textcodec", tag: "v0.1.2" } }
 ]
 ```
 

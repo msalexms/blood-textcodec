@@ -1,6 +1,6 @@
 /// Text encodings: detection, decoding to UTF-8 and encoding back, after the WHATWG standard.
 Package {
     name: "textcodec"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "."
 }
